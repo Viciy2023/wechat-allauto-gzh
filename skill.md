@@ -39,7 +39,7 @@
 - `menu` (自定义菜单): `create`, `get`, `delete`
 - `draft` (草稿箱): `add`, `get`, `delete`, `update`, `count`, `batchget`
 - `publish` (发布能力): `submit`, `get_status`, `delete`, `get_article`, `batchget`
-- `material` (永久素材): `get`, `delete`, `count`, `batchget`
+- `material` (永久素材): `get`, `delete`, `count`, `batchget`, `upload_image`, `upload_thumb`, `upload_article_image`
 - `user` (用户管理): `get_list`, `get_info`, `update_remark`
 - `comment` (留言管理): `open`, `close`, `list`, `markelect`, `unmarkelect`, `delete`, `reply`, `delete_reply`
 - `message` (消息与群发): `send_custom`, `send_mass`
@@ -48,6 +48,8 @@
 
 **调用示例**:
 - **保存草稿**: `wechat_manage_capability(app_id="...", app_secret="...", capability="draft", action="add", articles=[{"title": "标题", "content": "<html>...", "thumb_media_id": "..."}])`
+- **上传正文图片**: `wechat_manage_capability(app_id="...", app_secret="...", capability="material", action="upload_article_image", file_path="/root/.openclaw/workspace/wechat-allauto-gzh/image/inline.jpg")`
+- **上传封面图**: `wechat_manage_capability(app_id="...", app_secret="...", capability="material", action="upload_thumb", file_path="/root/.openclaw/workspace/wechat-allauto-gzh/image/cover.jpg")`
 - **获取用户列表**: `wechat_manage_capability(app_id="...", app_secret="...", capability="user", action="get_list", next_openid="")`
 
 ---

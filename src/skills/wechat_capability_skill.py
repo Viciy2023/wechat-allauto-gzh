@@ -1,6 +1,9 @@
-import requests
 import json
+import mimetypes
+from pathlib import Path
 from typing import Dict, List, Optional, Any
+
+import requests
 
 class WeChatCapabilityManager:
     """微信公众号能力管理 API 客户端"""
@@ -23,19 +26,19 @@ class WeChatCapabilityManager:
         """通用请求方法"""
         if not self.access_token:
             self.get_access_token()
-            
+
         url = f"https://api.weixin.qq.com{endpoint}"
         if params is None:
             params = {}
         params['access_token'] = self.access_token
-        
+
         if method.upper() == 'GET':
             response = requests.get(url, params=params)
         else:
             # 微信 API 通常要求 ensure_ascii=False 以避免中文乱码
             payload = json.dumps(data, ensure_ascii=False).encode('utf-8') if data else None
             response = requests.post(url, params=params, data=payload, headers={'Content-Type': 'application/json'})
-            
+
         result = response.json()
         # 简单的 token 过期重试逻辑
         if result.get('errcode') in [40001, 40014, 42001]:
@@ -46,7 +49,40 @@ class WeChatCapabilityManager:
             else:
                 response = requests.post(url, params=params, data=payload, headers={'Content-Type': 'application/json'})
             result = response.json()
-            
+
+        return result
+
+    def _upload_file(self, endpoint: str, file_path: str, field_name: str = 'media', params: dict = None, extra_form: dict = None) -> dict:
+        """上传文件到微信素材接口"""
+        if not self.access_token:
+            self.get_access_token()
+
+        target = Path(file_path)
+        if not target.exists() or not target.is_file():
+            raise FileNotFoundError(f"文件不存在: {file_path}")
+
+        url = f"https://api.weixin.qq.com{endpoint}"
+        request_params = dict(params or {})
+        request_params['access_token'] = self.access_token
+        form_data = dict(extra_form or {})
+        mime_type = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+
+        def do_request() -> dict:
+            with target.open('rb') as file_handle:
+                response = requests.post(
+                    url,
+                    params=request_params,
+                    data=form_data or None,
+                    files={field_name: (target.name, file_handle, mime_type)}
+                )
+            return response.json()
+
+        result = do_request()
+        if result.get('errcode') in [40001, 40014, 42001]:
+            self.get_access_token()
+            request_params['access_token'] = self.access_token
+            result = do_request()
+
         return result
 
     # ==========================================
@@ -156,6 +192,14 @@ class WeChatCapabilityManager:
             "count": count
         }
         return self._request('POST', '/cgi-bin/material/batchget_material', data=data)
+
+    def upload_article_image(self, file_path: str) -> dict:
+        """上传公众号正文图片，返回 URL"""
+        return self._upload_file('/cgi-bin/media/uploadimg', file_path=file_path)
+
+    def upload_permanent_material(self, file_path: str, type: str = 'image') -> dict:
+        """上传永久素材，适合封面图获取 media_id/thumb_media_id"""
+        return self._upload_file('/cgi-bin/material/add_material', file_path=file_path, params={'type': type})
 
     # ==========================================
     # 5. 用户管理 (User Management)
@@ -319,6 +363,9 @@ def wechat_manage_capability(app_id: str, app_secret: str, capability: str, acti
             elif action == 'delete': return manager.delete_material(kwargs.get('media_id'))
             elif action == 'count': return manager.get_material_count()
             elif action == 'batchget': return manager.batch_get_material(kwargs.get('type', 'image'), kwargs.get('offset', 0), kwargs.get('count', 20))
+            elif action == 'upload_image': return manager.upload_permanent_material(kwargs.get('file_path'), 'image')
+            elif action == 'upload_thumb': return manager.upload_permanent_material(kwargs.get('file_path'), 'image')
+            elif action == 'upload_article_image': return manager.upload_article_image(kwargs.get('file_path'))
             
         elif capability == 'user':
             if action == 'get_list': return manager.get_user_list(kwargs.get('next_openid', ''))
@@ -350,7 +397,52 @@ def wechat_manage_capability(app_id: str, app_secret: str, capability: str, acti
         elif capability == 'analysis':
             if action == 'get_article_summary': return manager.get_article_summary(kwargs.get('begin_date'), kwargs.get('end_date'))
             elif action == 'get_user_summary': return manager.get_user_summary(kwargs.get('begin_date'), kwargs.get('end_date'))
-            
+
+        elif capability == 'orchestration':
+            try:
+                from .wechat_formatter_skill import execute_wechat_draft_add, execute_wechat_draft_update
+            except ImportError:
+                from wechat_formatter_skill import execute_wechat_draft_add, execute_wechat_draft_update
+
+            if action == 'draft_add':
+                return execute_wechat_draft_add(
+                    app_id=app_id,
+                    app_secret=app_secret,
+                    title=kwargs.get('title', ''),
+                    markdown_content=kwargs.get('markdown_content', ''),
+                    media_list=kwargs.get('media_list'),
+                    cover_image_url=kwargs.get('cover_image_url'),
+                    thumb_media_id=kwargs.get('thumb_media_id'),
+                    digest=kwargs.get('digest', ''),
+                    author=kwargs.get('author', ''),
+                    content_source_url=kwargs.get('content_source_url', ''),
+                    need_open_comment=kwargs.get('need_open_comment', 0),
+                    only_fans_can_comment=kwargs.get('only_fans_can_comment', 0),
+                    theme_name=kwargs.get('theme_name', 'default'),
+                    themes_dir=kwargs.get('themes_dir', './themes'),
+                    allow_unmapped_images=kwargs.get('allow_unmapped_images', False),
+                )
+            elif action == 'draft_update':
+                return execute_wechat_draft_update(
+                    app_id=app_id,
+                    app_secret=app_secret,
+                    media_id=kwargs.get('media_id'),
+                    index=kwargs.get('index', 0),
+                    title=kwargs.get('title', ''),
+                    markdown_content=kwargs.get('markdown_content', ''),
+                    media_list=kwargs.get('media_list'),
+                    cover_image_url=kwargs.get('cover_image_url'),
+                    thumb_media_id=kwargs.get('thumb_media_id'),
+                    digest=kwargs.get('digest', ''),
+                    author=kwargs.get('author', ''),
+                    content_source_url=kwargs.get('content_source_url', ''),
+                    need_open_comment=kwargs.get('need_open_comment', 0),
+                    only_fans_can_comment=kwargs.get('only_fans_can_comment', 0),
+                    theme_name=kwargs.get('theme_name', 'default'),
+                    themes_dir=kwargs.get('themes_dir', './themes'),
+                    allow_unmapped_images=kwargs.get('allow_unmapped_images', False),
+                )
+
         return {"errcode": -1, "errmsg": f"不支持的能力或动作: {capability} -> {action}"}
         
     except Exception as e:

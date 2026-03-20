@@ -2,7 +2,7 @@ import re
 import html as html_module
 import yaml
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional
+from typing import Dict, List, Tuple, Optional, Any
 
 class ThemeLoader:
     """从 YAML 文件加载主题"""
@@ -324,17 +324,371 @@ class WeChatHTMLConverter:
 def convert_markdown_to_wechat_html(markdown_content: str, theme_name: str = "default", themes_dir: str = "./themes") -> str:
     """
     [OpenClaw Skill] 将 Markdown 文本转换为微信公众号兼容的 HTML 格式。
-    
+
     Args:
         markdown_content (str): 需要转换的 Markdown 文本内容。
         theme_name (str): 主题名称，默认 "default"。
         themes_dir (str): 主题 YAML 文件所在的目录路径。
-        
+
     Returns:
         str: 转换后的微信公众号兼容 HTML 字符串。
     """
     converter = WeChatHTMLConverter(theme_name=theme_name, themes_dir=themes_dir)
     return converter.convert(markdown_content)
+
+
+def replace_html_image_sources(html_content: str, image_url_mapping: Dict[str, str]) -> str:
+    """按映射替换 HTML 中的图片 src。"""
+    if not image_url_mapping:
+        return html_content
+
+    def replace_src(match):
+        src = match.group(1)
+        return f'src="{image_url_mapping.get(src, src)}"'
+
+    return re.sub(r'src="([^"]+)"', replace_src, html_content)
+
+
+def extract_markdown_image_urls(markdown_content: str) -> List[str]:
+    """提取 Markdown 中的图片 URL。"""
+    return [match.group(2) for match in re.finditer(r'!\[([^\]]*)\]\(([^)]+)\)', markdown_content)]
+
+
+def prepare_wechat_article_html(markdown_content: str, image_url_mapping: Optional[Dict[str, str]] = None, theme_name: str = "default", themes_dir: str = "./themes") -> Dict[str, Any]:
+    """将 Markdown 转换为微信 HTML，并按需替换正文图片 URL。"""
+    html_content = convert_markdown_to_wechat_html(markdown_content, theme_name=theme_name, themes_dir=themes_dir)
+    final_html = replace_html_image_sources(html_content, image_url_mapping or {})
+    return {
+        "html": final_html,
+        "image_url_mapping": image_url_mapping or {},
+        "source_image_urls": extract_markdown_image_urls(markdown_content)
+    }
+
+
+def prepare_wechat_article_payload(title: str, markdown_content: str, thumb_media_id: str, image_url_mapping: Optional[Dict[str, str]] = None, digest: str = "", author: str = "", content_source_url: str = "", need_open_comment: int = 0, only_fans_can_comment: int = 0, theme_name: str = "default", themes_dir: str = "./themes") -> Dict[str, Any]:
+    """组装可直接提交 draft.add 的 article payload。"""
+    prepared = prepare_wechat_article_html(
+        markdown_content,
+        image_url_mapping=image_url_mapping,
+        theme_name=theme_name,
+        themes_dir=themes_dir,
+    )
+    return {
+        "title": title,
+        "author": author,
+        "digest": digest,
+        "content": prepared["html"],
+        "content_source_url": content_source_url,
+        "thumb_media_id": thumb_media_id,
+        "need_open_comment": need_open_comment,
+        "only_fans_can_comment": only_fans_can_comment,
+    }
+
+
+
+def _dedupe_preserve_order(values: List[str]) -> List[str]:
+    seen = set()
+    result: List[str] = []
+    for value in values:
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
+
+def _normalize_media_list(media_list: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    if not isinstance(media_list, list):
+        return []
+    return [item for item in media_list if isinstance(item, dict)]
+
+
+
+def _string_candidates(*values: Optional[str]) -> List[str]:
+    return _dedupe_preserve_order([value.strip() for value in values if isinstance(value, str) and value.strip()])
+
+
+
+def _resolve_media_file_path(media_item: Dict[str, Any]) -> Optional[str]:
+    for candidate in _string_candidates(
+        media_item.get("resolvedPath"),
+        media_item.get("localPath"),
+    ):
+        if Path(candidate).exists() and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+
+def _is_wechat_hosted_image_url(url: str) -> bool:
+    return "mmbiz.qpic.cn" in url or "mmbiz.qlogo.cn" in url
+
+
+
+def _build_media_source_candidates(media_item: Dict[str, Any]) -> List[str]:
+    candidates: List[str] = []
+    for raw_value in _string_candidates(
+        media_item.get("resolvedPath"),
+        media_item.get("localPath"),
+        media_item.get("url"),
+    ):
+        candidates.append(raw_value)
+        try:
+            candidates.append(Path(raw_value).as_posix())
+        except Exception:
+            pass
+    return _dedupe_preserve_order(candidates)
+
+
+
+def _select_cover_media(media_list: List[Dict[str, Any]], cover_image_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    normalized_cover = cover_image_url.strip() if isinstance(cover_image_url, str) and cover_image_url.strip() else None
+
+    for item in media_list:
+        if item.get("placement") == "cover":
+            return item
+
+    if normalized_cover:
+        for item in media_list:
+            if normalized_cover in _build_media_source_candidates(item):
+                return item
+
+    return media_list[0] if media_list else None
+
+
+
+def _select_inline_media(media_list: List[Dict[str, Any]], cover_media: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def sort_key(item: Dict[str, Any]) -> tuple:
+        ordinal = item.get("ordinal")
+        return (ordinal is None, ordinal if isinstance(ordinal, int) else 0)
+
+    return sorted(
+        [item for item in media_list if item is not cover_media and item.get("placement") != "cover"],
+        key=sort_key,
+    )
+
+
+
+def _build_image_url_mapping_from_media(
+    markdown_content: str,
+    media_list: Optional[List[Dict[str, Any]]] = None,
+    manager: Any = None,
+    allow_unmapped_images: bool = False,
+) -> Dict[str, Any]:
+    normalized_media_list = _normalize_media_list(media_list)
+    source_image_urls = extract_markdown_image_urls(markdown_content)
+    mapping: Dict[str, str] = {}
+    uploaded_items: List[Dict[str, Any]] = []
+
+    for media_item in _select_inline_media(normalized_media_list, None):
+        local_file_path = _resolve_media_file_path(media_item)
+        if not local_file_path:
+            continue
+
+        upload_result = manager.upload_article_image(local_file_path)
+        uploaded_url = upload_result.get("url")
+        if not uploaded_url:
+            raise ValueError(f"正文图片上传失败: {upload_result}")
+
+        candidate_sources = _build_media_source_candidates(media_item)
+        for candidate in candidate_sources:
+            mapping[candidate] = uploaded_url
+
+        uploaded_items.append({
+            "media": media_item,
+            "file_path": local_file_path,
+            "upload_result": upload_result,
+            "uploaded_url": uploaded_url,
+            "source_candidates": candidate_sources,
+        })
+
+    unresolved_sources = [
+        source for source in source_image_urls
+        if source not in mapping and not _is_wechat_hosted_image_url(source)
+    ]
+    if unresolved_sources and not allow_unmapped_images:
+        raise ValueError(f"正文图片缺少可上传映射: {unresolved_sources}")
+
+    return {
+        "image_url_mapping": mapping,
+        "uploaded_inline_media": uploaded_items,
+        "source_image_urls": source_image_urls,
+        "unresolved_sources": unresolved_sources,
+    }
+
+
+
+def prepare_wechat_draft_operation(
+    app_id: str,
+    app_secret: str,
+    title: str,
+    markdown_content: str,
+    media_list: Optional[List[Dict[str, Any]]] = None,
+    cover_image_url: Optional[str] = None,
+    media_id: Optional[str] = None,
+    index: int = 0,
+    thumb_media_id: Optional[str] = None,
+    digest: str = "",
+    author: str = "",
+    content_source_url: str = "",
+    need_open_comment: int = 0,
+    only_fans_can_comment: int = 0,
+    theme_name: str = "default",
+    themes_dir: str = "./themes",
+    allow_unmapped_images: bool = False,
+) -> Dict[str, Any]:
+    """将 markdown + mediaList + coverImageUrl 直接编排并执行为 draft.add / draft.update。"""
+    try:
+        from .wechat_capability_skill import WeChatCapabilityManager
+    except ImportError:
+        from wechat_capability_skill import WeChatCapabilityManager
+
+    manager = WeChatCapabilityManager(app_id, app_secret)
+    normalized_media_list = _normalize_media_list(media_list)
+    cover_media = _select_cover_media(normalized_media_list, cover_image_url=cover_image_url)
+
+    image_plan = _build_image_url_mapping_from_media(
+        markdown_content,
+        media_list=normalized_media_list,
+        manager=manager,
+        allow_unmapped_images=allow_unmapped_images,
+    )
+
+    effective_thumb_media_id = thumb_media_id
+    uploaded_cover_result = None
+    cover_file_path = _resolve_media_file_path(cover_media) if cover_media else None
+    if not effective_thumb_media_id:
+        if not cover_file_path:
+            raise ValueError("缺少可上传的封面图片，无法生成 thumb_media_id")
+        uploaded_cover_result = manager.upload_permanent_material(cover_file_path, 'image')
+        effective_thumb_media_id = uploaded_cover_result.get("media_id") or uploaded_cover_result.get("thumb_media_id")
+        if not effective_thumb_media_id:
+            raise ValueError(f"封面图片上传失败: {uploaded_cover_result}")
+
+    article = prepare_wechat_article_payload(
+        title=title,
+        markdown_content=markdown_content,
+        thumb_media_id=effective_thumb_media_id,
+        image_url_mapping=image_plan["image_url_mapping"],
+        digest=digest,
+        author=author,
+        content_source_url=content_source_url,
+        need_open_comment=need_open_comment,
+        only_fans_can_comment=only_fans_can_comment,
+        theme_name=theme_name,
+        themes_dir=themes_dir,
+    )
+
+    if media_id:
+        action = "update"
+        request_payload = {
+            "media_id": media_id,
+            "index": index,
+            "articles": article,
+        }
+        api_result = manager.update_draft(media_id, index, article)
+    else:
+        action = "add"
+        request_payload = {
+            "articles": [article],
+        }
+        api_result = manager.add_draft([article])
+
+    return {
+        "action": action,
+        "api_result": api_result,
+        "request_payload": request_payload,
+        "article": article,
+        "thumb_media_id": effective_thumb_media_id,
+        "cover_media": cover_media,
+        "cover_upload": uploaded_cover_result,
+        "cover_file_path": cover_file_path,
+        "image_url_mapping": image_plan["image_url_mapping"],
+        "uploaded_inline_media": image_plan["uploaded_inline_media"],
+        "source_image_urls": image_plan["source_image_urls"],
+        "unresolved_sources": image_plan["unresolved_sources"],
+    }
+
+
+
+def execute_wechat_draft_add(
+    app_id: str,
+    app_secret: str,
+    title: str,
+    markdown_content: str,
+    media_list: Optional[List[Dict[str, Any]]] = None,
+    cover_image_url: Optional[str] = None,
+    thumb_media_id: Optional[str] = None,
+    digest: str = "",
+    author: str = "",
+    content_source_url: str = "",
+    need_open_comment: int = 0,
+    only_fans_can_comment: int = 0,
+    theme_name: str = "default",
+    themes_dir: str = "./themes",
+    allow_unmapped_images: bool = False,
+) -> Dict[str, Any]:
+    """执行 draft.add 发布编排。"""
+    return prepare_wechat_draft_operation(
+        app_id=app_id,
+        app_secret=app_secret,
+        title=title,
+        markdown_content=markdown_content,
+        media_list=media_list,
+        cover_image_url=cover_image_url,
+        thumb_media_id=thumb_media_id,
+        digest=digest,
+        author=author,
+        content_source_url=content_source_url,
+        need_open_comment=need_open_comment,
+        only_fans_can_comment=only_fans_can_comment,
+        theme_name=theme_name,
+        themes_dir=themes_dir,
+        allow_unmapped_images=allow_unmapped_images,
+    )
+
+
+
+def execute_wechat_draft_update(
+    app_id: str,
+    app_secret: str,
+    media_id: str,
+    index: int,
+    title: str,
+    markdown_content: str,
+    media_list: Optional[List[Dict[str, Any]]] = None,
+    cover_image_url: Optional[str] = None,
+    thumb_media_id: Optional[str] = None,
+    digest: str = "",
+    author: str = "",
+    content_source_url: str = "",
+    need_open_comment: int = 0,
+    only_fans_can_comment: int = 0,
+    theme_name: str = "default",
+    themes_dir: str = "./themes",
+    allow_unmapped_images: bool = False,
+) -> Dict[str, Any]:
+    """执行 draft.update 发布编排。"""
+    return prepare_wechat_draft_operation(
+        app_id=app_id,
+        app_secret=app_secret,
+        title=title,
+        markdown_content=markdown_content,
+        media_list=media_list,
+        cover_image_url=cover_image_url,
+        media_id=media_id,
+        index=index,
+        thumb_media_id=thumb_media_id,
+        digest=digest,
+        author=author,
+        content_source_url=content_source_url,
+        need_open_comment=need_open_comment,
+        only_fans_can_comment=only_fans_can_comment,
+        theme_name=theme_name,
+        themes_dir=themes_dir,
+        allow_unmapped_images=allow_unmapped_images,
+    )
 
 if __name__ == "__main__":
     # 测试用例
